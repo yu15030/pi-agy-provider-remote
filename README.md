@@ -2,6 +2,72 @@
 
 Run **Google Antigravity** (`agy`) models inside the [Pi coding agent](https://pi.dev), keeping Pi's TUI, tool cards, permissions, skills, MCP servers, and sessions while the official `agy` CLI (`acp` or `stream-json`) runs underneath.
 
+## Remote Gateway Mode (This Fork)
+
+This fork is maintained on top of [teededung/pi-agy-provider](https://github.com/teededung/pi-agy-provider) and adds an optional **remote WebSocket gateway** (`local` remains the default so upstream behavior is preserved). Multiple Windows/Pi clients and `@agegr/pi-web` sessions can share one server-side `agy` login while keeping tool execution on the user's local machine with no reverse SSH port forwarding.
+
+### Key Features
+
+- **Single WebSocket transport**: Carries ACP chat streams, thinking deltas, step/usage snapshots, and local Pi tool callbacks (`bridge.call` / `bridge.result`) over one authenticated connection.
+- **Single warm `agy acp` multiplexing**: One resident `agy acp` worker serves concurrent conversations across devices and subagents with LRU open-session caching, idle/RSS guards, and Single-Flight + TTL auxiliary command caching (`models`, `usage`, `agents`, `login --status`).
+- **Disconnect resume & same-session serialization**: Bounded sequence replay buffer (`90s` grace window) recovers in-flight streams and pending tool calls across reconnects; per-`sessionId` serialization and `-32603` cancel-race retry protect rapid cancel-then-reprompt flows (e.g. `pi-web` steer notifications).
+- **Direct TLS + fallback URL**: Supports self-signed TLS certificates via `caFile` / `caPem` (`rejectUnauthorized: true`) and an automatic `fallbackUrl` when the primary WebSocket handshake fails or times out.
+- **`pi-web` shared `ModelRuntime` subagent isolation**: Routes every `streamSimple` call by `options.sessionId`, isolating parent sessions and concurrent `load_extensions: true` / `false` subagents into separate gateway connections, bridges, and `agy` conversations.
+
+### Install the Credential-Free Package
+
+Download `pi-agy-provider-1.1.38.tgz` from [Releases](https://github.com/yu15030/pi-agy-provider-remote/releases) (or use `dist/pi-agy-provider-1.1.38.tgz` in this repo), or install directly from GitHub:
+
+```bash
+pi install git:github.com/yu15030/pi-agy-provider-remote
+```
+
+On Windows, you can install from the tarball with the helper script:
+
+```powershell
+.\scripts\install-on-windows.ps1 `
+  -TarballPath .\dist\pi-agy-provider-1.1.38.tgz `
+  -GatewayUrl "wss://your-gateway-host:8443/your-random-path/ws" `
+  -GatewayFallbackUrl "wss://your-fallback-domain/your-random-path/ws" `
+  -GatewayToken "your-gateway-token" `
+  -GatewayCaFile "C:\path\to\gateway-ca.crt"
+```
+
+### Client Configuration (`~/.pi/agent/settings.json`)
+
+```json
+{
+  "antigravity": {
+    "transport": "remote",
+    "gateway": {
+      "url": "wss://your-gateway-host:8443/your-random-path/ws",
+      "fallbackUrl": "wss://your-fallback-domain/your-random-path/ws",
+      "token": "your-gateway-token",
+      "caFile": "~/certs/gateway-ca.crt"
+    }
+  }
+}
+```
+
+### Server Gateway (`gateway/`)
+
+Run `gateway/server.ts` with Node 24 (`--experimental-strip-types`) on the host where `agy` is installed and authenticated. Configure it via environment variables (recommended in a `0600` env file):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGY_GATEWAY_HOST` / `AGY_GATEWAY_PORT` | `127.0.0.1` / `18765` | Loopback bind address behind Nginx/TLS reverse proxy |
+| `AGY_GATEWAY_TOKEN` | _(required)_ | Bearer token(s), comma-separated |
+| `AGY_GATEWAY_MODE` | `optimized` | `optimized` (warm pool + resume) or `baseline` |
+| `AGY_GATEWAY_PROXY` | `http://127.0.0.1:7890` | Optional outbound proxy for `agy` (`none` to disable) |
+| `AGY_GATEWAY_MAX_WORKERS` | `1` | Primary resident worker count |
+| `AGY_GATEWAY_WORKER_CONCURRENCY` | `1` | Concurrent `session/prompt` slots per worker |
+| `AGY_GATEWAY_MAX_OPEN_SESSIONS` | `8` | Open-session LRU limit per worker |
+| `AGY_GATEWAY_IDLE_RECYCLE_MS` | `600000` | Idle recycle timeout (`0` disables timer recycling) |
+| `AGY_GATEWAY_MAX_IDLE_RSS_MB` | `380` | Idle RSS safety recycle threshold |
+| `AGY_GATEWAY_RESUME_GRACE_MS` | `90000` | Disconnect replay grace period |
+
+---
+
 ## Why This Exists
 
 I use this extension daily on my own projects and refine it continuously around two goals: **stability** and **speed**. Huge kudos to the Antigravity team for `agy` native and its multi-agent capabilities. `pi-agy-provider` is simply an option if you enjoy working inside Pi's TUI and extension ecosystem; it is **not** a replacement for `agy`, because `agy` itself remains the foundation powering every model turn underneath.

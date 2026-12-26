@@ -16,11 +16,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/teededung/pi-agy-provider.git"
+    "url": "git+https://github.com/yu15030/pi-agy-provider-remote.git"
   },
-  "homepage": "https://github.com/teededung/pi-agy-provider#readme",
+  "homepage": "https://github.com/yu15030/pi-agy-provider-remote#readme",
   "bugs": {
-    "url": "https://github.com/teededung/pi-agy-provider/issues"
+    "url": "https://github.com/yu15030/pi-agy-provider-remote/issues"
   },
   "files": [
     "index.ts",
@@ -44,7 +44,8 @@
     "effect": "4.0.5",
     "proper-lockfile": "4.1.2",
     "semver": "^7.8.5",
-    "which": "^7.0.0"
+    "which": "^7.0.0",
+    "ws": "^8.23.4"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -57,6 +58,7 @@
     "@types/proper-lockfile": "4.1.4",
     "@types/semver": "^7.8.0",
     "@types/which": "^3.0.4",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2"
   },
   "scripts": {

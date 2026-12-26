@@ -69,6 +69,71 @@ export class AgyTurnController {
     return tools;
   }
 
+  /**
+   * Collect immediately following `bridge_call` events emitted back-to-back
+   * (e.g. when a model launches multiple parallel `Agent` calls in one turn)
+   * so Pi receives them in a single `toolUse` message and runs them concurrently.
+   * Any non-`bridge_call` event encountered is placed back at the front of the queue.
+   */
+  async collectAdjacentBridgeCalls(
+    windowMs = 40,
+    maxBatch = 16,
+  ): Promise<Array<Extract<AgyActivity, { type: "bridge_call" }>>> {
+    const collected: Array<Extract<AgyActivity, { type: "bridge_call" }>> = [];
+    while (collected.length < maxBatch && this.#queue.length > 0) {
+      const head = this.#queue[0]!;
+      if (head.type !== "bridge_call") return collected;
+      this.#queue.shift();
+      collected.push(head);
+    }
+    if (windowMs <= 0 || this.#closed || this.#failure || collected.length >= maxBatch) {
+      return collected;
+    }
+
+    const deadline = Date.now() + windowMs;
+    while (collected.length < maxBatch && !this.#closed && !this.#failure) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const nextAct = await new Promise<AgyActivity | null>((resolve) => {
+        let settled = false;
+        const finish = (act: AgyActivity | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(act);
+        };
+        const waiter: Waiter = (activity, error) => {
+          if (error) {
+            this.#failure ??= error;
+            finish(null);
+            return;
+          }
+          finish(activity);
+        };
+        const timer = setTimeout(() => {
+          const idx = this.#waiters.indexOf(waiter);
+          if (idx >= 0) this.#waiters.splice(idx, 1);
+          finish(null);
+        }, remaining);
+        timer.unref?.();
+        this.#waiters.push(waiter);
+      });
+      if (!nextAct) break;
+      if (nextAct.type !== "bridge_call") {
+        this.#queue.unshift(nextAct);
+        break;
+      }
+      collected.push(nextAct);
+      while (collected.length < maxBatch && this.#queue.length > 0) {
+        const head = this.#queue[0]!;
+        if (head.type !== "bridge_call") return collected;
+        this.#queue.shift();
+        collected.push(head);
+      }
+    }
+    return collected;
+  }
+
   /** Keep the terminal result pending while Pi executes incomplete-tool replay.
    * Unlike push(), this also works after the executor has closed the turn.
    */

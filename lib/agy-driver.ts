@@ -5,6 +5,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpAuthMethod, AcpQuotaSnapshot } from "./agy-acp-client.ts";
 import { AgyAcpDriverSession } from "./agy-acp-driver.ts";
+import { getSharedRemoteGatewayClient, type RemoteGatewayClient } from "./remote-gateway-client.ts";
+import { RemoteAgyGatewayExecutor } from "./remote-gateway-executor.ts";
+import { resolveAgyTransportConfig } from "./transport.ts";
 import { normalizeAgyOrchestratorConfig, type AgyModelInfo } from "./models.ts";
 import {
   AgyModelEffortFallbackError,
@@ -1706,6 +1709,16 @@ export class SwitchableAgyTurnExecutor implements AgyTurnExecutor {
   }
 }
 
-export function createAgyTurnExecutor(env: NodeJS.ProcessEnv = process.env): AgyTurnExecutor {
+export function createAgyTurnExecutor(
+  env: NodeJS.ProcessEnv = process.env,
+  remoteClient?: RemoteGatewayClient,
+): AgyTurnExecutor {
+  const transport = resolveAgyTransportConfig(env);
+  if (transport.mode === "remote") {
+    const client = remoteClient ?? getSharedRemoteGatewayClient(transport.gateway);
+    return new SwitchableAgyTurnExecutor("acp", {
+      createExecutor: () => new RemoteAgyGatewayExecutor(client),
+    });
+  }
   return new SwitchableAgyTurnExecutor(resolveAgyDriverMode(env));
 }

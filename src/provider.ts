@@ -54,7 +54,14 @@ import {
   type AgyOrchestratorConfig,
 } from "../lib/models.ts";
 import { readAgyProcessProfile, type AgyProcessProfile } from "../lib/agy-profile.ts";
-import { ensureReadOnlyAgyAgent } from "../lib/pi-tools-agent.ts";
+import {
+  ensureReadOnlyAgyAgent,
+  PI_NO_TOOLS_AGENT_NAME,
+  PI_READ_ONLY_AGENT_NAME,
+} from "../lib/pi-tools-agent.ts";
+import { getSharedRemoteGatewayClient } from "../lib/remote-gateway-client.ts";
+import { getRemoteSessionRouter, type RemoteStreamSimpleFn } from "../lib/remote-session-router.ts";
+import { resolveAgyTransportConfig } from "../lib/transport.ts";
 import type { AgyActivity, AgyUsage } from "../lib/reducer.ts";
 import type { AgyReplayStore } from "../lib/replay.ts";
 import { mapAgyToolToNative } from "../lib/native-tools.ts";
@@ -1282,18 +1289,36 @@ export function isBridgedMcpStep(
   },
   serverName: string,
 ): boolean {
-  if (!serverName) return false;
   const cleanName = activity.name.replace(/^Run\s+/i, "");
-  if (cleanName === "call_mcp_tool" && activity.args?.ServerName === serverName) {
+  if (/^pi__[A-Za-z0-9_]+$/.test(cleanName)) {
     return true;
   }
-  return (
-    cleanName.startsWith(`mcp_${serverName}_pi__`) ||
-    cleanName.startsWith(`${serverName}/pi__`) ||
-    cleanName.startsWith(`${serverName}:pi__`) ||
-    cleanName.startsWith(`${serverName}: pi__`) ||
-    /^pi__[A-Za-z0-9_]+$/.test(cleanName)
-  );
+  const candidates = new Set<string>(["pi-bridge"]);
+  if (serverName) candidates.add(serverName);
+  const rawServer = activity.args?.ServerName;
+  if (cleanName === "call_mcp_tool" && typeof rawServer === "string") {
+    for (const candidate of candidates) {
+      if (
+        rawServer === candidate ||
+        rawServer.startsWith(`${candidate}_`) ||
+        rawServer.startsWith(`${candidate}-`)
+      ) {
+        return true;
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (
+      new RegExp(`^mcp_${escaped}(?:[-_][A-Za-z0-9_-]+)?_pi__`).test(cleanName) ||
+      cleanName.startsWith(`${candidate}/pi__`) ||
+      cleanName.startsWith(`${candidate}:pi__`) ||
+      cleanName.startsWith(`${candidate}: pi__`)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface OneShotConsultOverride {
@@ -1490,6 +1515,13 @@ export function streamAntigravity(
   getOrchestratorConfig?: () => AgyOrchestratorConfig | undefined,
   /** Optional lookup returning a signed-in `google-ai-ultra/<model>` fallback when Antigravity hits quota. */
   resolveUltraFallback?: (modelId: string) => string | undefined,
+  /** Optional session-id routing hooks for shared `ModelRuntime` hosts (e.g. `pi-web`). */
+  sessionRouting?: {
+    getOwnerSessionId: () => string | undefined;
+    isShutdown: () => boolean;
+    getDefaultCwd: () => string;
+    allowDelegation?: boolean;
+  },
 ) {
   let hadBoostInConversation = false;
   let hadTeamworkInConversation = false;
@@ -1501,11 +1533,74 @@ export function streamAntigravity(
   let currentTurnHadGrillBefore = false;
   let currentTurnHadSwarmBefore = false;
 
-  return (
+  const streamSimpleFn: RemoteStreamSimpleFn = (
     model: Model<string>,
     context: TranscriptContext,
     options?: SimpleStreamOptions,
   ): AssistantMessageEventStream => {
+    // Route foreign/subagent sessions (or callers landing on a shut-down
+    // extension instance in a shared `ModelRuntime`) before touching this
+    // instance's runtime, service, or bridge.
+    if (
+      sessionRouting?.allowDelegation !== false &&
+      resolveAgyTransportConfig().mode === "remote"
+    ) {
+      const reqSessionId = options?.sessionId?.trim();
+      const ownerSessionId = sessionRouting?.getOwnerSessionId()?.trim();
+      const shutdown = sessionRouting?.isShutdown() ?? false;
+      const router = getRemoteSessionRouter();
+      if (
+        reqSessionId &&
+        (shutdown ||
+          (ownerSessionId && reqSessionId !== ownerSessionId) ||
+          (!ownerSessionId && router.hasPrimary(reqSessionId)))
+      ) {
+        const primary = router.getPrimary(reqSessionId);
+        if (primary && primary !== streamSimpleFn) {
+          return primary(model, context, options);
+        }
+        return router.streamEphemeral(reqSessionId, model, context, options, {
+          defaultCwd: sessionRouting?.getDefaultCwd() ?? process.cwd(),
+          getModelInfo,
+          resolveUltraFallback,
+          createStream: (args) =>
+            streamAntigravity(
+              args.runtime,
+              args.service,
+              args.replay,
+              args.bridge,
+              args.onSettled,
+              () => undefined,
+              args.isActiveTool,
+              undefined,
+              createIsolatedRuntime,
+              args.getModelInfo,
+              args.getProcessProfile,
+              args.getBridgeRevision,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              args.resolveUltraFallback,
+              {
+                getOwnerSessionId: () => args.sessionId,
+                isShutdown: () => false,
+                getDefaultCwd: args.getDefaultCwd,
+                allowDelegation: false,
+              },
+            ),
+        });
+      }
+    }
+
     const stream = createAssistantMessageEventStream();
 
     (async () => {
@@ -1556,10 +1651,17 @@ export function streamAntigravity(
               : undefined;
             await turnRuntime.runPromise(turnService.close).catch(() => {});
             if (snap?.conversationId) {
-              const { deleteDisposableAgyConversation } = await import(
-                "../lib/conversation-metadata.ts"
-              );
-              await deleteDisposableAgyConversation(snap.conversationId).catch(() => {});
+              const transport = resolveAgyTransportConfig();
+              if (transport.mode === "remote") {
+                await getSharedRemoteGatewayClient(transport.gateway)
+                  .request("conv.delete", { conversationId: snap.conversationId })
+                  .catch(() => {});
+              } else {
+                const { deleteDisposableAgyConversation } = await import(
+                  "../lib/conversation-metadata.ts"
+                );
+                await deleteDisposableAgyConversation(snap.conversationId).catch(() => {});
+              }
             }
           })
           .finally(() => isolatedRuntime?.dispose().catch(() => {}));
@@ -1777,12 +1879,15 @@ export function streamAntigravity(
           !postBridgeSnapshot.hasLiveTurn
             ? extractTrailingBridgeToolResults(context.messages, userBatch.start)
             : [];
+        const isRemoteTransport = resolveAgyTransportConfig().mode === "remote";
         const canUseAskUserQuestion =
           !isolatedRequest &&
           bridge.hasTool("ask_user_question") &&
-          (bridge.running
-            ? Boolean(processProfile.mcpDirectory)
-            : Boolean(processProfile.agent?.startsWith("pi-tools")));
+          (isRemoteTransport
+            ? Boolean(processProfile.agent?.startsWith("pi-tools"))
+            : bridge.running
+              ? Boolean(processProfile.mcpDirectory)
+              : Boolean(processProfile.agent?.startsWith("pi-tools")));
         const baseTurnPrompt = isGrill
           ? explicitGrillCommand || !currentTurnHadGrillBefore
             ? `${buildGrillMePrompt({ useAskUserQuestion: canUseAskUserQuestion })}\n\n${prompt}`
@@ -1877,7 +1982,11 @@ export function streamAntigravity(
           (sideRequest && isReadOnlyAsideSystemPrompt(systemPrompt));
         const readOnlyAgent =
           isolatedRequest && readOnlyPermissions && !processProfile.agent
-            ? await ensureReadOnlyAgyAgent(summaryOnly ? "notools" : "readonly")
+            ? isRemoteTransport
+              ? summaryOnly
+                ? PI_NO_TOOLS_AGENT_NAME
+                : PI_READ_ONLY_AGENT_NAME
+              : await ensureReadOnlyAgyAgent(summaryOnly ? "notools" : "readonly")
             : undefined;
 
         const acpImages =
@@ -2625,31 +2734,42 @@ export function streamAntigravity(
             case "bridge_call": {
               if (isolatedRequest) break;
               // agy invoked a pi tool through the bridge: end this message
-              // with a toolUse for the REAL pi tool so pi executes it with
-              // full ownership (hooks, permissions, rendering, abort).
+              // with a toolUse for the REAL pi tool(s) so pi executes them with
+              // full ownership (hooks, permissions, rendering, abort). Batch
+              // adjacent parallel bridge calls (e.g. multiple `Agent` calls)
+              // into one toolUse message so pi-web runs them concurrently.
               closeText();
               closePendingForBridge();
-              const toolCall = {
-                type: "toolCall" as const,
-                id: activity.id,
-                name: activity.name,
-                arguments: activity.args,
+              const emitBridgeToolCall = (
+                call: Extract<AgyActivity, { type: "bridge_call" }>,
+              ) => {
+                const toolCall = {
+                  type: "toolCall" as const,
+                  id: call.id,
+                  name: call.name,
+                  arguments: call.args,
+                };
+                output.content.push(toolCall);
+                const index = output.content.length - 1;
+                stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
+                stream.push({
+                  type: "toolcall_delta",
+                  contentIndex: index,
+                  delta: JSON.stringify(toolCall.arguments ?? {}),
+                  partial: output,
+                });
+                stream.push({
+                  type: "toolcall_end",
+                  contentIndex: index,
+                  toolCall,
+                  partial: output,
+                });
               };
-              output.content.push(toolCall);
-              const index = output.content.length - 1;
-              stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
-              stream.push({
-                type: "toolcall_delta",
-                contentIndex: index,
-                delta: JSON.stringify(toolCall.arguments ?? {}),
-                partial: output,
-              });
-              stream.push({
-                type: "toolcall_end",
-                contentIndex: index,
-                toolCall,
-                partial: output,
-              });
+              emitBridgeToolCall(activity);
+              const siblings = await controller.collectAdjacentBridgeCalls(40);
+              for (const sibling of siblings) {
+                emitBridgeToolCall(sibling);
+              }
               endWithToolUse();
               return;
             }
@@ -2802,4 +2922,5 @@ export function streamAntigravity(
 
     return stream;
   };
+  return streamSimpleFn;
 }

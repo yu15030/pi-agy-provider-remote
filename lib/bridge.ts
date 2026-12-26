@@ -258,6 +258,24 @@ export class AgyPiBridge {
     );
   }
 
+  getToolCatalog(): BridgeToolListEntry[] {
+    return this.#buildToolCatalog();
+  }
+
+  /**
+   * Dispatch a tool call received from a remote `agy-gateway` over WebSocket.
+   * Dynamic tools (e.g. `pi__activate_skill`) run immediately in-process;
+   * regular Pi tools reuse the exact same pending-call + `pushBridgeCall` flow
+   * as local HTTP MCP calls so Pi's native cards, hooks, and permissions apply.
+   */
+  async dispatchExternalCall(call: {
+    id: string;
+    name: string;
+    args: JsonObject;
+  }): Promise<BridgeCallResult> {
+    return this.#routeCall(call.name, call.args, call.id);
+  }
+
   get catalogRevision(): number {
     return this.#catalogRevision;
   }
@@ -565,7 +583,11 @@ export class AgyPiBridge {
    * to execute it. Fails closed: no active turn, unknown tool, or timeout
    * all produce an isError result rather than hanging agy.
    */
-  async #routeCall(mcpName: string, args: JsonObject): Promise<BridgeCallResult> {
+  async #routeCall(
+    mcpName: string,
+    args: JsonObject,
+    externalCallId?: string,
+  ): Promise<BridgeCallResult> {
     if (!mcpName.startsWith(BRIDGE_TOOL_PREFIX)) {
       return {
         content: `antigravity: unknown tool "${mcpName}" — only ${BRIDGE_TOOL_PREFIX}* bridge tools exist.`,
@@ -576,13 +598,17 @@ export class AgyPiBridge {
     const dynamic = this.#dynamic.get(tool);
     if (dynamic) return dynamic.handler(args);
     if (this.#tools.some((def) => def.name === tool)) {
-      return this.#routeToPiTool(tool, args);
+      return this.#routeToPiTool(tool, args, externalCallId);
     }
     return { content: `antigravity: tool "${tool}" is not currently active in pi.`, isError: true };
   }
 
-  async #routeToPiTool(tool: string, args: JsonObject): Promise<BridgeCallResult> {
-    const id = `pi-bridge-${++this.#seq}`;
+  async #routeToPiTool(
+    tool: string,
+    args: JsonObject,
+    externalCallId?: string,
+  ): Promise<BridgeCallResult> {
+    const id = externalCallId || `pi-bridge-${++this.#seq}`;
     const dispatched = this.#onCall?.({ id, tool, args }) ?? false;
     if (!dispatched) {
       return {

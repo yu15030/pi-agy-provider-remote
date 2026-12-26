@@ -53,7 +53,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { piConfigDir, readJson, writeJson } from "./lib/config.ts";
 import {
@@ -76,10 +76,35 @@ import {
 import {
   normalizeAgyDriverMode,
   resolveAgyDriverMode,
+  createAgyTurnExecutor,
   type AgyDriverMode,
 } from "./lib/agy-driver.ts";
 import { parseAgyAgents, readAgyProcessProfile } from "./lib/agy-profile.ts";
 import { createPiToolsAgent } from "./lib/pi-tools-agent.ts";
+import {
+  normalizeAgyTransportMode,
+  resolveAgyTransportConfig,
+  type AgyTransportMode,
+} from "./lib/transport.ts";
+import {
+  createScopedRemoteGatewayClient,
+  getSharedRemoteGatewayClient,
+  type RemoteGatewayClient,
+} from "./lib/remote-gateway-client.ts";
+import {
+  getRemoteSessionRouter,
+  type RemoteStreamSimpleFn,
+} from "./lib/remote-session-router.ts";
+import type {
+  GatewayAuxAgentsResult,
+  GatewayAuxLoginStatusResult,
+  GatewayAuxModelsResult,
+  GatewayAuxUsageResult,
+  GatewayConvExistsResult,
+  GatewayConvStepsResult,
+  GatewayConvTitleResult,
+  GatewayHealthSnapshot,
+} from "./lib/gateway-protocol.ts";
 import { readAgyToolMode, resolveAgyToolModeCommand, type AgyToolMode } from "./lib/tool-mode.ts";
 import {
   loadEffectiveAgyOrchestratorConfig,
@@ -87,8 +112,10 @@ import {
   loadSavedAgyToolMode,
   saveAgyDriverMode,
   saveAgyFooterMode,
+  saveAgyGatewaySettings,
   saveAgyOrchestratorConfig,
   saveAgyToolMode,
+  saveAgyTransportMode,
 } from "./lib/tool-mode-settings.ts";
 import { removeMcpCacheEntry } from "./lib/mcp-cache.ts";
 import { createPrivateMcpConfig } from "./lib/mcp-config.ts";
@@ -375,11 +402,46 @@ function normalizeModels(models: AgyModelInfo[]): AgyModelInfo[] {
     });
 }
 
-async function listAgyModels(): Promise<AgyModelInfo[]> {
+async function listAgyModels(clientOverride?: RemoteGatewayClient): Promise<AgyModelInfo[]> {
+  const transport = resolveAgyTransportConfig();
+  if (transport.mode === "remote") {
+    try {
+      const client = clientOverride ?? getSharedRemoteGatewayClient(transport.gateway);
+      const res = await client.request<GatewayAuxModelsResult>("aux.models", { refresh: false });
+      return Array.isArray(res?.models) ? res.models : [];
+    } catch {
+      return [];
+    }
+  }
   try {
     return parseAgyModels(await execAgy(["models"]));
   } catch {
     return [];
+  }
+}
+
+async function checkRemoteOrLocalConvExists(
+  conversationId: string,
+  clientOverride?: RemoteGatewayClient,
+): Promise<boolean> {
+  const transport = resolveAgyTransportConfig();
+  if (transport.mode === "remote") {
+    try {
+      const client = clientOverride ?? getSharedRemoteGatewayClient(transport.gateway);
+      const res = await client.request<GatewayConvExistsResult>("conv.exists", { conversationId });
+      return Boolean(res?.exists);
+    } catch {
+      return false;
+    }
+  }
+  return agyConversationExists(conversationId);
+}
+
+function redactGatewayOrigin(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw;
   }
 }
 
@@ -665,10 +727,16 @@ installModelSelectorSelectionPatch();
  * shared closure context from pinning the first extension instance's `pi`
  * handle in memory across reloads.
  */
-function createReloadableRuntime(liveActivitySink: { current: (activity: AgyActivity) => void }) {
-  return createAntigravityRuntime(undefined, {
-    onLiveActivity: (activity) => liveActivitySink.current(activity),
-  });
+function createReloadableRuntime(
+  liveActivitySink: { current: (activity: AgyActivity) => void },
+  remoteClient?: RemoteGatewayClient,
+) {
+  return createAntigravityRuntime(
+    remoteClient ? createAgyTurnExecutor(process.env, remoteClient) : undefined,
+    {
+      onLiveActivity: (activity) => liveActivitySink.current(activity),
+    },
+  );
 }
 
 function createReloadableBridgeManager(
@@ -812,8 +880,32 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   const notifyWarningSink = adoptedReload?.notifyWarningSink ?? {
     current: (_message: string) => {},
   };
-  const runtime = adoptedReload?.runtime ?? createReloadableRuntime(liveActivitySink);
+  const transportConfig = resolveAgyTransportConfig();
+  const isRemoteTransport = () => resolveAgyTransportConfig().mode === "remote";
+  const remoteClient = isRemoteTransport()
+    ? createScopedRemoteGatewayClient(transportConfig.gateway)
+    : undefined;
+  const runtime = adoptedReload?.runtime ?? createReloadableRuntime(liveActivitySink, remoteClient);
   const service = adoptedReload?.service ?? runtime.runSync(AntigravityRuntime);
+  let remoteBridgeSynced = false;
+  let ownerSessionId: string | undefined;
+  let extensionShutdown = false;
+  let registeredStreamSimple: RemoteStreamSimpleFn | undefined;
+  const syncRemoteSessionRegistration = (ctx?: ExtensionContext) => {
+    if (!ctx) return;
+    const probed = probeCtx(() => ctx.sessionManager.getSessionId());
+    if (probed.stale || !probed.value) return;
+    const nextSid = probed.value.trim();
+    if (!nextSid) return;
+    if (ownerSessionId && ownerSessionId !== nextSid) {
+      getRemoteSessionRouter().unregisterPrimary(ownerSessionId, registeredStreamSimple);
+    }
+    ownerSessionId = nextSid;
+    if (isRemoteTransport() && !extensionShutdown && registeredStreamSimple) {
+      getRemoteSessionRouter().registerPrimary(ownerSessionId, registeredStreamSimple);
+    }
+  };
+
   const replay = new AgyReplayStore();
   let currentCache = getInitialModelCache();
   let observedContextTokens: number | undefined;
@@ -821,7 +913,23 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   let persistedConversationKey: string | undefined;
 
   function refreshObservedNativeSteps(conversationId: string | undefined): void {
-    observedNativeSteps = conversationId ? readAgyConversationStepCount(conversationId) : undefined;
+    if (!conversationId) {
+      observedNativeSteps = undefined;
+      return;
+    }
+    if (isRemoteTransport() && remoteClient) {
+      void remoteClient
+        .request<GatewayConvStepsResult>("conv.steps", { conversationId })
+        .then((res) => {
+          if (typeof res?.steps === "number" && res.steps > 0) {
+            observedNativeSteps = res.steps;
+            requestFooterRender?.();
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    observedNativeSteps = readAgyConversationStepCount(conversationId);
   }
 
   function noteObservedStepFromActivity(activity: AgyActivity): void {
@@ -1251,6 +1359,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (trackedConversationId === conversationId) {
       trackedConversationId = undefined;
     }
+    if (isRemoteTransport()) return;
     detachAgyConversationBridgeMetadata(
       conversationId,
       undefined,
@@ -1382,6 +1491,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
       return;
     }
+    if (isRemoteTransport() && remoteClient) {
+      const updated = await remoteClient
+        .request<GatewayConvTitleResult>("conv.title", {
+          conversationId,
+          title: effectiveTitle,
+        })
+        .then((res) => Boolean(res?.updated))
+        .catch(() => false);
+      if (updated) {
+        titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
+      }
+      return;
+    }
     if (!explicitName && !(await shouldApplyFallbackAgyTitle(conversationId))) {
       titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
       return;
@@ -1504,6 +1626,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     persistToolSummaries();
     return service.pushBridgeCall({ ...call, args: cleanedArgs });
   });
+  if (remoteClient) {
+    remoteClient.setBridgeCallHandler((call) =>
+      bridge.dispatchExternalCall({ id: call.id, name: call.name, args: call.args }),
+    );
+  }
 
   // tasksUi is populated by the session_start handler; read it lazily via sink
   // so warm `/reload` handoff rebinds warnings to the newly loaded instance.
@@ -1532,9 +1659,41 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
   }
 
+  function computeBridgeCatalogDigest(catalog: ReturnType<typeof bridge.getToolCatalog>): string {
+    return createHash("sha256").update(JSON.stringify(catalog)).digest("hex").slice(0, 16);
+  }
+
+  function syncRemoteBridgeCatalog(
+    client: NonNullable<typeof remoteClient>,
+    force = false,
+  ): void {
+    bridge.refreshTools();
+    const catalog = bridge.getToolCatalog();
+    const digest = computeBridgeCatalogDigest(catalog);
+    const changed = client.setToolCatalog("pi-bridge", digest, catalog);
+    remoteBridgeSynced = !changed;
+    if (!force && !changed) return;
+    if (client.connected) {
+      void client
+        .syncTools("pi-bridge", digest, catalog)
+        .then(() => {
+          if (client.lastSyncedRevision === digest) remoteBridgeSynced = true;
+        })
+        .catch(() => {
+          remoteBridgeSynced = false;
+        });
+    }
+  }
+
   async function ensureBridgeRegistered(ui?: ExtensionUIContext): Promise<void> {
     const mode = getToolMode();
     validateToolMode(mode);
+    if (isRemoteTransport()) {
+      const client = remoteClient ?? getSharedRemoteGatewayClient(resolveAgyTransportConfig().gateway);
+      syncRemoteBridgeCatalog(client, false);
+      void client.ensureConnected().catch(() => {});
+      return;
+    }
     // Native mode supports built-in MCP only. Pi mode can execute any active Pi tool.
     const resources = probeCtx(() => [...pi.getAllTools(), ...pi.getCommands()]);
     if (mode === "native" && !resources.stale) {
@@ -1574,6 +1733,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (isolated) return readAgyProcessProfile();
     if (switchingToolMode) {
       throw new Error("antigravity: tool mode is changing; retry when the switch finishes.");
+    }
+    if (isRemoteTransport()) {
+      const configured = readAgyProcessProfile();
+      if (getToolMode() === "native") return configured;
+      return { ...configured, agent: "pi-tools-remote" };
     }
     const profile = {
       ...readAgyProcessProfile(),
@@ -1644,7 +1808,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
    * plumbing stays so a future direct-mode catalog needs no new wiring.
    */
   const getBootstrapSuffix = () => {
-    bridgeManager.warnSkillsUnavailable(bridgedSkills());
+    if (!isRemoteTransport()) {
+      bridgeManager.warnSkillsUnavailable(bridgedSkills());
+    }
     return undefined;
   };
 
@@ -1745,6 +1911,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   }
 
   async function reconcileExternalAuthSignal(ctx: ExtensionContext | undefined): Promise<boolean> {
+    if (isRemoteTransport()) return false;
     if (authReconcileInFlight || agyAgentActive || hasRunningSubagent()) return false;
     authReconcileInFlight = true;
     try {
@@ -1765,7 +1932,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   }
 
   function ensureAuthSignalWatcher(): void {
-    if (stopAuthWatcher) return;
+    if (isRemoteTransport() || stopAuthWatcher) return;
     stopAuthWatcher = watchAgyAuthSignals(() => {
       if (agyAgentActive || hasRunningSubagent()) return;
       void reconcileExternalAuthSignal(activeSessionCtx).catch(() => {});
@@ -2481,99 +2648,112 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   const registerAntigravityProvider = (models: AgyModelInfo[]) => {
     const visibleModels = models.filter((model) => !isAgyModelHidden(model.id));
+    const streamSimple = streamAntigravity(
+      runtime,
+      service,
+      replay,
+      bridge,
+      (outcome) => {
+        setAgyCompactingUi(false);
+        lastSettledOutcome = outcome;
+        lastSettledSpawnedSubagent = subagentSpawnedThisTurn;
+        subagentSpawnedThisTurn = false;
+        const hadOneShotBoost = oneShotBoost;
+        oneShotBoost = false;
+        const grillCompleted =
+          isGrillActive() && inspectGrillResponseMarker(outcome?.responseText ?? "");
+        if (hadOneShotBoost || teamworkLaunchedThisTurn || grillCompleted) {
+          if (teamworkLaunchedThisTurn) {
+            teamworkLaunchedThisTurn = false;
+            oneShotTeamwork = false;
+            sessionTeamworkMode = false;
+          }
+          if (grillCompleted) {
+            oneShotGrill = false;
+            sessionGrillMode = false;
+          }
+          updateOrchestrationStatus(tasksUi);
+        }
+        updateAgyTasksWidget();
+      },
+      getBootstrapSuffix,
+      isActiveTool,
+      handleAgyActivity,
+      createAntigravityRuntime,
+      (modelId) =>
+        currentCache.models.find((candidate) => candidate.id === modelId) ??
+        ALL_FALLBACK_MODELS.find((candidate) => candidate.id === modelId),
+      getProcessProfile,
+      isRemoteTransport()
+        ? () => remoteClient?.lastSyncedRevision ?? "remote"
+        : bridgeManager.processRevision,
+      getSystemPromptRelay,
+      isBoostActive,
+      getOneShotConsult,
+      () => currentCache.models,
+      (consult) => {
+        lastConsultUsed = consult;
+        if (tasksUi) updateConsultStatus(tasksUi);
+      },
+      isTeamworkActive,
+      () => {
+        if (!activeSessionCtx) return undefined;
+        const probedBranch = probeCtx(() => activeSessionCtx?.sessionManager.getBranch());
+        return probedBranch.stale ? undefined : probedBranch.value;
+      },
+      isGoalActive,
+      (request, options) => {
+        sessionGrillMode = false;
+        oneShotGrill = false;
+        if (!activeGoal || activeGoal.request !== request) {
+          activeGoal = {
+            request,
+            startedAt: Date.now(),
+            continuations: 0,
+            boost: options?.boost,
+          };
+        } else {
+          activeGoal.paused = undefined;
+          if (options?.boost) {
+            activeGoal.boost = true;
+          }
+        }
+        persistGoalState();
+        updateOrchestrationStatus(tasksUi);
+      },
+      isGrillActive,
+      isSwarmActive,
+      () => refreshOrchestratorState().config,
+      (modelId) => {
+        if (!activeSessionCtx) return undefined;
+        const probed = probeCtx(() =>
+          activeSessionCtx!.modelRegistry
+            .getAvailable()
+            .filter((m) => m.provider === "google-ai-ultra"),
+        );
+        if (probed.stale || probed.value.length === 0) return undefined;
+        const exact = probed.value.find((m) => m.id.toLowerCase() === modelId.toLowerCase());
+        const fallback = exact ?? probed.value[0];
+        return fallback ? `${fallback.provider}/${fallback.id}` : undefined;
+      },
+      {
+        getOwnerSessionId: () => ownerSessionId,
+        isShutdown: () => extensionShutdown,
+        getDefaultCwd: () => activeSessionCtx?.cwd || tasksSessionCwd || process.cwd(),
+        allowDelegation: true,
+      },
+    );
+    registeredStreamSimple = streamSimple;
+    if (ownerSessionId && isRemoteTransport() && !extensionShutdown) {
+      getRemoteSessionRouter().registerPrimary(ownerSessionId, streamSimple);
+    }
     pi.registerProvider("antigravity", {
       name: "Google Antigravity (agy)",
       baseUrl: "agy://local-stream-json",
       apiKey: "agy-local-session",
       api: "antigravity-stream-json",
       models: visibleModels.map(toProviderModel),
-      streamSimple: streamAntigravity(
-        runtime,
-        service,
-        replay,
-        bridge,
-        (outcome) => {
-          setAgyCompactingUi(false);
-          lastSettledOutcome = outcome;
-          lastSettledSpawnedSubagent = subagentSpawnedThisTurn;
-          subagentSpawnedThisTurn = false;
-          const hadOneShotBoost = oneShotBoost;
-          oneShotBoost = false;
-          const grillCompleted =
-            isGrillActive() && inspectGrillResponseMarker(outcome?.responseText ?? "");
-          if (hadOneShotBoost || teamworkLaunchedThisTurn || grillCompleted) {
-            if (teamworkLaunchedThisTurn) {
-              teamworkLaunchedThisTurn = false;
-              oneShotTeamwork = false;
-              sessionTeamworkMode = false;
-            }
-            if (grillCompleted) {
-              oneShotGrill = false;
-              sessionGrillMode = false;
-            }
-            updateOrchestrationStatus(tasksUi);
-          }
-          updateAgyTasksWidget();
-        },
-        getBootstrapSuffix,
-        isActiveTool,
-        handleAgyActivity,
-        createAntigravityRuntime,
-        (modelId) =>
-          currentCache.models.find((candidate) => candidate.id === modelId) ??
-          ALL_FALLBACK_MODELS.find((candidate) => candidate.id === modelId),
-        getProcessProfile,
-        bridgeManager.processRevision,
-        getSystemPromptRelay,
-        isBoostActive,
-        getOneShotConsult,
-        () => currentCache.models,
-        (consult) => {
-          lastConsultUsed = consult;
-          if (tasksUi) updateConsultStatus(tasksUi);
-        },
-        isTeamworkActive,
-        () => {
-          if (!activeSessionCtx) return undefined;
-          const probedBranch = probeCtx(() => activeSessionCtx?.sessionManager.getBranch());
-          return probedBranch.stale ? undefined : probedBranch.value;
-        },
-        isGoalActive,
-        (request, options) => {
-          sessionGrillMode = false;
-          oneShotGrill = false;
-          if (!activeGoal || activeGoal.request !== request) {
-            activeGoal = {
-              request,
-              startedAt: Date.now(),
-              continuations: 0,
-              boost: options?.boost,
-            };
-          } else {
-            activeGoal.paused = undefined;
-            if (options?.boost) {
-              activeGoal.boost = true;
-            }
-          }
-          persistGoalState();
-          updateOrchestrationStatus(tasksUi);
-        },
-        isGrillActive,
-        isSwarmActive,
-        () => refreshOrchestratorState().config,
-        (modelId) => {
-          if (!activeSessionCtx) return undefined;
-          const probed = probeCtx(() =>
-            activeSessionCtx!.modelRegistry
-              .getAvailable()
-              .filter((m) => m.provider === "google-ai-ultra"),
-          );
-          if (probed.stale || probed.value.length === 0) return undefined;
-          const exact = probed.value.find((m) => m.id.toLowerCase() === modelId.toLowerCase());
-          const fallback = exact ?? probed.value[0];
-          return fallback ? `${fallback.provider}/${fallback.id}` : undefined;
-        },
-      ),
+      streamSimple,
     });
   };
 
@@ -2620,6 +2800,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event, ctx) => {
     clearIdleDriverReleaseTimer();
+    syncRemoteSessionRegistration(ctx);
     const provider = probeCtx(() => ctx.model?.provider);
     if (!provider.stale) {
       syncWrapperToolActivation(provider.value);
@@ -2632,6 +2813,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
     captureSkills(event.systemPromptOptions?.skills);
     refreshSkillTools();
+    if (!provider.stale && provider.value === "antigravity" && isRemoteTransport() && remoteClient) {
+      syncRemoteBridgeCatalog(remoteClient);
+    }
   });
 
   // While a Boost, Teamwork, or subagent-bearing turn is streaming, pressing
@@ -2747,6 +2931,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
 
   let usagePrewarmController: AbortController | undefined;
+  let lastRemoteUsagePrewarmAt = 0;
   let deferredStartupTimer: ReturnType<typeof setTimeout> | undefined;
   let deferredSweepTimer: ReturnType<typeof setTimeout> | undefined;
   const clearDeferredSessionTimers = () => {
@@ -2771,6 +2956,27 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } else {
         return;
       }
+    }
+    if (isRemoteTransport() && remoteClient) {
+      // Only fetch remote quota on explicit refresh (staleMs === 0); avoid spawning
+      // the 377 MB `agy usage --json` binary during session startup or after turns.
+      if (options?.staleMs !== 0) {
+        return;
+      }
+      lastRemoteUsagePrewarmAt = Date.now();
+      const controller = new AbortController();
+      usagePrewarmController = controller;
+      void remoteClient
+        .request<GatewayAuxUsageResult>(
+          "aux.usage",
+          { refresh: true },
+          { signal: controller.signal },
+        )
+        .catch(() => {})
+        .finally(() => {
+          if (usagePrewarmController === controller) usagePrewarmController = undefined;
+        });
+      return;
     }
     const controller = new AbortController();
     usagePrewarmController = controller;
@@ -2983,6 +3189,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     clearDeferredSessionTimers();
     cachedSessionNameEntry = undefined;
     activeSessionCtx = ctx;
+    syncRemoteSessionRegistration(ctx);
 
     // Validate warm reload compatibility AFTER Pi has populated CLI flags (`--agy-tools`)
     // and loaded settings (`antigravity.driver`, auth state).
@@ -3080,6 +3287,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     syncWrapperToolActivation(ctx.model?.provider);
     refreshToolModeStatus(ctx);
     if (!isReload && ctx.model?.provider === "antigravity") {
+      if (isRemoteTransport() && remoteClient) {
+        void remoteClient.ensureConnected().catch(() => {});
+      }
       triggerUsagePrewarm(ctx);
     }
     selectedModelKey = ctx.model ? `${ctx.model.provider}:${ctx.model.id}` : undefined;
@@ -3095,7 +3305,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         : undefined;
     let compatibleRestore =
       restored &&
-      (await agyConversationExists(restored.conversationId))
+      (await checkRemoteOrLocalConvExists(restored.conversationId))
         ? restored
         : undefined;
     let nativeForkedState: PersistedAgyConversation | undefined;
@@ -3107,7 +3317,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         getToolMode(),
         BRIDGE_ENABLED ? mcpConfig.serverName : undefined,
       );
-      if (forkable && (await agyConversationExists(forkable.conversationId))) {
+      if (forkable && (await checkRemoteOrLocalConvExists(forkable.conversationId))) {
         const forkedConversationId = await runAntigravity(
           runtime,
           service.forkSession({
@@ -3136,7 +3346,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (previousConversationId && previousConversationId !== compatibleRestore?.conversationId) {
       detachConversationMetadata(previousConversationId, 250);
     }
-    if (!isReload) {
+    if (!isReload && !isRemoteTransport()) {
       deferredSweepTimer = setTimeout(() => {
         deferredSweepTimer = undefined;
         void scheduleBackgroundPiToolsSweep();
@@ -3182,7 +3392,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     lastRenderedLive = -1;
     lastRenderedArtifacts = -1;
     lastRenderedSubagents = -1;
-    if (!isReload) {
+    if (!isReload && !isRemoteTransport()) {
       updateAgyTasksWidget();
     }
     renderAgyStatusWidget(true);
@@ -3323,7 +3533,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           )
         : undefined;
     let compatibleTreeRestore =
-      treeCandidate && (await agyConversationExists(treeCandidate.state.conversationId))
+      treeCandidate && (await checkRemoteOrLocalConvExists(treeCandidate.state.conversationId))
         ? treeCandidate
         : undefined;
 
@@ -3339,7 +3549,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         getToolMode(),
         currentBridgeServer,
       );
-      if (midForkCandidate && (await agyConversationExists(midForkCandidate.conversationId))) {
+      if (midForkCandidate && (await checkRemoteOrLocalConvExists(midForkCandidate.conversationId))) {
         const forkedConversationId = await runAntigravity(
           runtime,
           service.forkSession({
@@ -3607,6 +3817,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       return;
     }
 
+    extensionShutdown = true;
+    if (ownerSessionId) {
+      getRemoteSessionRouter().unregisterPrimary(ownerSessionId, registeredStreamSimple);
+    }
+
     if (pendingLeaveAgyPromise) {
       await pendingLeaveAgyPromise.catch(() => {});
     }
@@ -3626,7 +3841,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         });
       if (
         needsTitleSync &&
-        (!shutdownConversationId || (await agyConversationExists(shutdownConversationId)))
+        (!shutdownConversationId || (await checkRemoteOrLocalConvExists(shutdownConversationId)))
       ) {
         await syncSessionNameToAgy(activeSessionCtx, shutdownConversationId, undefined, {
           skipDetach: true,
@@ -3640,7 +3855,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // service.close has given SIGTERM its grace. Every target in this set was
     // verified by live ancestry or a current lsof hold moments earlier.
     const sweepTargets = new Set<number>();
-    if (!isReload) {
+    if (!isReload && !isRemoteTransport()) {
       // Signal every process-group-leading child of our tracked agy processes.
       // agy >= 1.2.0 runs tasks in their own process groups, so killAllAgyTrees
       // (which only reaches agy's own group) leaves them running; ancestry is
@@ -3706,7 +3921,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } catch {
         // Disposed gracefully
       }
-      if (!isReload) {
+      if (!isReload && !isRemoteTransport()) {
         // Escalate: any signalled group that still holds members ignored its
         // SIGTERM — force it now. -pgid addresses the group, so a dead leader's
         // pid can never be confused with a reused process. Recorded orphans go
@@ -3732,8 +3947,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       // `agy acp` exited, `agy acp`'s SIGTERM handler can flush an orphan summary
       // row into `conversation_summaries.db`. Purge any orphan index entry once the
       // daemon has terminated so `conversation_summaries.db` matches `conversations/*.db`.
-      if (shutdownConversationId && !(await agyConversationExists(shutdownConversationId))) {
+      if (
+        !isRemoteTransport() &&
+        shutdownConversationId &&
+        !(await agyConversationExists(shutdownConversationId))
+      ) {
         await deleteDisposableAgyConversation(shutdownConversationId).catch(() => {});
+      }
+      if (!isReload && remoteClient) {
+        remoteClient.close();
       }
     }
   });
@@ -3774,7 +3996,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const id = snapshot.conversationId;
       if (id) await syncSessionNameToAgy(ctx, id);
       const piSessionName = probeCtx(() => ctx.sessionManager.getSessionName()?.trim());
-      const metadata = id ? await readAgyConversationMetadata(id) : undefined;
+      const metadata = id
+        ? isRemoteTransport() && remoteClient
+          ? await remoteClient
+              .request<Awaited<ReturnType<typeof readAgyConversationMetadata>>>("conv.metadata", {
+                conversationId: id,
+              })
+              .catch(() => undefined)
+          : await readAgyConversationMetadata(id)
+        : undefined;
       const metadataTitle =
         (!piSessionName.stale && piSessionName.value ? statusOneLine(piSessionName.value) : undefined) ??
         (metadata?.metadata?.title ? statusOneLine(metadata.metadata.title) : undefined);
@@ -4133,11 +4363,14 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const notifyAllStatus = async () => {
       const driver = await getActiveDriverMode();
       const footer = getFooterMode();
+      const transport = resolveAgyTransportConfig();
       const envDriver = process.env.PI_ANTIGRAVITY_DRIVER?.trim();
       const driverNote = envDriver ? ` (env: ${envDriver})` : "";
+      const envTransport = process.env.PI_ANTIGRAVITY_TRANSPORT?.trim();
+      const transportNote = envTransport ? ` (env: ${envTransport})` : "";
       const orch = formatOrchestratorStatusLine();
       ctx.ui.notify(
-        `antigravity config:\n- driver: ${driver}${driverNote}\n- footer: ${footer.toUpperCase()}\n- orchestrator: ${orch}`,
+        `antigravity config:\n- transport: ${transport.mode}${transportNote}\n- gateway: ${transport.gateway.url} (clientId: ${transport.gateway.clientId})\n- driver: ${driver}${driverNote}\n- footer: ${footer.toUpperCase()}\n- orchestrator: ${orch}`,
         "info",
       );
     };
@@ -4214,13 +4447,59 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       return;
     }
 
+    if (key === "transport") {
+      if (!subArg || subArg.toLowerCase() === "status") {
+        const transport = resolveAgyTransportConfig();
+        ctx.ui.notify(
+          `antigravity: transport is ${transport.mode} (gateway: ${transport.gateway.url}).`,
+          "info",
+        );
+        return;
+      }
+      const next = normalizeAgyTransportMode(subArg);
+      if (!next) {
+        ctx.ui.notify('agy-config transport: usage "/agy-config transport [local|remote|status]".', "error");
+        return;
+      }
+      await saveAgyTransportMode(next);
+      ctx.ui.notify(
+        `antigravity: transport saved as ${next}. Run /reload (or restart Pi) to apply.`,
+        "info",
+      );
+      return;
+    }
+
+    if (key === "gateway") {
+      if (!subArg || subArg.toLowerCase() === "status") {
+        const transport = resolveAgyTransportConfig();
+        ctx.ui.notify(
+          `antigravity gateway: url=${transport.gateway.url} token=${transport.gateway.token ? "configured" : "missing"} clientId=${transport.gateway.clientId}`,
+          "info",
+        );
+        return;
+      }
+      try {
+        await saveAgyGatewaySettings({ url: subArg });
+        ctx.ui.notify(
+          `antigravity: gateway URL saved as ${subArg}. Run /reload (or restart Pi) to apply.`,
+          "info",
+        );
+      } catch (error) {
+        ctx.ui.notify(
+          `agy-config gateway: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+      }
+      return;
+    }
+
     if (key === "orchestrator" || key === "orch") {
       await handleAgyOrchestratorCommand(subArg, ctx);
       return;
     }
 
     ctx.ui.notify(
-      'agy-config: usage "/agy-config [status | driver [acp|stream-json|one-shot|status] | footer [on|off|status] | orchestrator [...]]".',
+      'agy-config: usage "/agy-config [status | transport [local|remote|status] | gateway <ws-url> | driver [acp|stream-json|one-shot|status] | footer [on|off|status] | orchestrator [...]]".',
       "error",
     );
   }
@@ -4514,6 +4793,21 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const first = tokens[0]?.toLowerCase();
       if (first === "status") {
+        if (isRemoteTransport() && remoteClient) {
+          const res = await remoteClient
+            .request<GatewayAuxLoginStatusResult>("aux.login_status", { refresh: true })
+            .catch(() => undefined);
+          const loginStatus = res?.status;
+          ctx.ui.notify(
+            loginStatus
+              ? loginStatus.signedIn
+                ? `remote account: ${loginStatus.email ?? loginStatus.raw}${loginStatus.method ? ` (${loginStatus.method})` : ""}`
+                : `remote account: ${loginStatus.raw}`
+              : "remote account: unavailable (check gateway connection/proxy).",
+            "info",
+          );
+          return;
+        }
         const [snap, loginStatus] = await Promise.all([
           runAntigravity(runtime, service.snapshot),
           checkAgyLoginStatus(),
@@ -4618,7 +4912,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         return;
       }
       try {
-        const agents = parseAgyAgents(await execAgy(["agents"]));
+        const agents = isRemoteTransport() && remoteClient
+          ? (await remoteClient.request<GatewayAuxAgentsResult>("aux.agents", { refresh: true })).agents
+          : parseAgyAgents(await execAgy(["agents"]));
         ctx.ui.notify(
           agents.length > 0
             ? `antigravity custom agents:\n${agents.map((agent) => `• ${agent}`).join("\n")}`
@@ -4639,6 +4935,67 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       if (args.trim()) {
         ctx.ui.notify('agy-doctor: usage "/agy-doctor".', "error");
+        return;
+      }
+      if (isRemoteTransport()) {
+        const transport = resolveAgyTransportConfig();
+        const client = remoteClient ?? getSharedRemoteGatewayClient(transport.gateway);
+        const lines = [
+          "antigravity doctor (remote gateway)",
+          `transport: remote`,
+          `gateway: ${redactGatewayOrigin(transport.gateway.url)}`,
+          ...(transport.gateway.fallbackUrl
+            ? [`fallback: ${redactGatewayOrigin(transport.gateway.fallbackUrl)}`]
+            : []),
+          `clientId: ${client.clientId}`,
+          `token: ${transport.gateway.token ? "configured" : "MISSING"}`,
+        ];
+        try {
+          const t0 = Date.now();
+          const health = await client.request<GatewayHealthSnapshot>(
+            "gateway.health",
+            { probe: true },
+            { timeoutMs: 15_000 },
+          );
+          const rttMs = Date.now() - t0;
+          const wsStats = client.stats();
+          lines.push(
+            `ws: connected=${wsStats.connected} activeUrl=${redactGatewayOrigin(wsStats.activeUrl)} rtt=${rttMs}ms reconnects=${wsStats.reconnectCount}`,
+            `gateway mode: ${health.gatewayMode} · uptime=${Math.round(health.uptimeMs / 1000)}s`,
+            `remote agy: ${health.agyBinary} (${health.agyVersion ?? "unknown"})`,
+            health.agyLogin
+              ? `remote auth: ${health.agyLogin.signedIn ? (health.agyLogin.email ?? health.agyLogin.raw) : health.agyLogin.raw}`
+              : "remote auth: unknown",
+            `clients: ${health.connectedClients} · activeTurns=${health.activeTurns} · detachedTurns=${health.detachedTurns}`,
+            `pool: maxWorkers=${health.maxWorkers} concurrency=${health.workerConcurrency} maxOpenSessions=${health.maxOpenSessions} mcpProxy=${health.mcpProxyPort ?? "none"}`,
+            `memory: gatewayRss=${health.gatewayRssMb ?? "?"}MB · hostAvail=${health.hostMemAvailableMb ?? "?"}/${health.hostMemTotalMb ?? "?"}MB`,
+          );
+          for (const w of health.workers) {
+            lines.push(
+              `worker[${w.profile}]: state=${w.state} pid=${w.pid ?? "none"} rss=${w.rssMb ?? "?"}MB openSessions=${w.openSessions} active=${w.activeTurns} spawns=${w.spawnCount} reused=${w.reusedTurns}`,
+            );
+          }
+          if (health.auxStats) {
+            const a = health.auxStats;
+            lines.push(
+              `aux cache: models(exec=${a.modelsExecCount}, hit=${a.modelsCacheHits}) usage(exec=${a.usageExecCount}, hit=${a.usageCacheHits}) login(exec=${a.loginExecCount}, hit=${a.loginCacheHits})`,
+            );
+          }
+          lines.push(
+            `bridge: mode=${getToolMode()} synced=${Boolean(client.lastSyncedRevision)} revision=${client.lastSyncedRevision ?? "none"}`,
+          );
+          const snap = await runAntigravity(runtime, service.snapshot).catch(() => undefined);
+          if (snap?.conversationId) {
+            const exists = await checkRemoteOrLocalConvExists(snap.conversationId);
+            lines.push(`conversation: ${snap.conversationId} · remote db ${exists ? "readable" : "missing"}`);
+          }
+          ctx.ui.notify(lines.join("\n"), "info");
+        } catch (error) {
+          lines.push(
+            `ws: ERROR ${error instanceof Error ? error.message : String(error)}`,
+          );
+          ctx.ui.notify(lines.join("\n"), "error");
+        }
         return;
       }
       const lines = ["antigravity doctor"];
@@ -5094,7 +5451,17 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         ctx.ui.notify('agy-usage: usage "/agy-usage".', "error");
         return;
       }
-      await openAgyUsagePicker(ctx, (signal) => fetchAgyUsage({ signal }));
+      await openAgyUsagePicker(ctx, async (signal) => {
+        if (isRemoteTransport() && remoteClient) {
+          const res = await remoteClient.request<GatewayAuxUsageResult>(
+            "aux.usage",
+            { refresh: true },
+            { signal },
+          );
+          return res.report;
+        }
+        return fetchAgyUsage({ signal });
+      });
     },
   });
 

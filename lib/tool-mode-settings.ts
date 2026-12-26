@@ -8,6 +8,12 @@ import { normalizeAgyDriverMode, type AgyDriverMode } from "./agy-driver.ts";
 import type { AgyFooterMode } from "./footer.ts";
 import { normalizeAgyOrchestratorConfig, type AgyOrchestratorConfig } from "./models.ts";
 import type { AgyToolMode } from "./tool-mode.ts";
+import {
+  normalizeAgyTransportMode,
+  validateGatewayWsUrl,
+  type AgyTransportMode,
+  type SavedAgyGatewaySettings,
+} from "./transport.ts";
 
 function settingsPath(): string {
   return path.join(getAgentDir(), "settings.json");
@@ -117,7 +123,7 @@ export function loadEffectiveAgyOrchestratorConfig(
 }
 
 async function saveAntigravitySetting(
-  key: "toolMode" | "footer" | "driver" | "orchestrator",
+  key: "toolMode" | "footer" | "driver" | "orchestrator" | "transport" | "gateway",
   value: unknown,
   file = settingsPath(),
 ): Promise<void> {
@@ -177,4 +183,52 @@ export async function saveAgyOrchestratorConfig(
   file = settingsPath(),
 ): Promise<void> {
   await saveAntigravitySetting("orchestrator", normalizeAgyOrchestratorConfig(config), file);
+}
+
+/** Read saved transport mode ("local" | "remote") under antigravity.transport. */
+export function loadSavedAgyTransportMode(file = settingsPath()): AgyTransportMode | undefined {
+  const document = readDocument(file);
+  const piAgy = isRecord(document["pi-agy"]) ? document["pi-agy"] : undefined;
+  const antigravity = document.antigravity as Record<string, unknown> | undefined;
+  const raw = piAgy?.transport ?? antigravity?.transport;
+  if (raw === undefined) return undefined;
+  const mode = normalizeAgyTransportMode(raw);
+  if (!mode) {
+    throw new Error('Pi settings antigravity.transport must be exactly "local" or "remote".');
+  }
+  return mode;
+}
+
+/** Persist transport preference ("local" | "remote") under antigravity.transport. */
+export async function saveAgyTransportMode(
+  mode: AgyTransportMode,
+  file = settingsPath(),
+): Promise<void> {
+  await saveAntigravitySetting("transport", mode, file);
+}
+
+/** Merge gateway settings under antigravity.gateway while preserving unspecified fields. */
+export async function saveAgyGatewaySettings(
+  patch: SavedAgyGatewaySettings,
+  file = settingsPath(),
+): Promise<void> {
+  const document = readDocument(file);
+  const existingAntigravity = isRecord(document.antigravity) ? document.antigravity : {};
+  const existing = isRecord(existingAntigravity.gateway)
+    ? (existingAntigravity.gateway as SavedAgyGatewaySettings)
+    : {};
+  const next: SavedAgyGatewaySettings = { ...existing };
+  if (patch.url !== undefined) next.url = validateGatewayWsUrl(patch.url);
+  if (patch.fallbackUrl !== undefined) {
+    const trimmed = patch.fallbackUrl.trim();
+    next.fallbackUrl = trimmed ? validateGatewayWsUrl(trimmed) : undefined;
+  }
+  if (patch.token !== undefined) next.token = patch.token.trim();
+  if (patch.clientId !== undefined) next.clientId = patch.clientId.trim();
+  if (patch.caFile !== undefined) next.caFile = patch.caFile.trim();
+  if (patch.caPem !== undefined) next.caPem = patch.caPem.trim();
+  if (patch.reconnectMaxMs !== undefined) next.reconnectMaxMs = patch.reconnectMaxMs;
+  if (patch.resumeGraceMs !== undefined) next.resumeGraceMs = patch.resumeGraceMs;
+  if (patch.requestTimeoutMs !== undefined) next.requestTimeoutMs = patch.requestTimeoutMs;
+  await saveAntigravitySetting("gateway", next, file);
 }
